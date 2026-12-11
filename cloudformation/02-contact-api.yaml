@@ -4,8 +4,11 @@ Description: 'Lumori - [2/3] Contact form backend: Lambda + API Gateway HTTP API
 # Deploy in eu-west-1 BEFORE 03-hosting.yaml (its output feeds the CloudFront origin).
 # Prerequisites:
 #   1. Verify your sender email/domain in SES (eu-west-1) before first submission.
-#   2. Store your hCaptcha secret in SSM Parameter Store:
-#      aws ssm put-parameter --name /lumori/hcaptcha-secret --value "YOUR_SECRET" --type SecureString
+#   2. Store your hCaptcha secret in SSM Parameter Store (deploy.sh creates a
+#      placeholder in stg; prod requires the real value):
+#      aws ssm put-parameter --name /lumori/prod/hcaptcha-secret --value "YOUR_SECRET" --type SecureString
+#   3. deploy.sh also creates /lumori/<env>/origin-verify-secret, the shared secret
+#      CloudFront sends to prove that a request came through the distribution.
 
 Parameters:
   Environment:
@@ -17,10 +20,10 @@ Parameters:
     Default: lumori
   SesFromEmail:
     Type: String
-    Description: Verified SES sender address, e.g. contact@lumori.es
+    Description: Verified SES sender address, e.g. contact@example.com
   SesToEmail:
     Type: String
-    Default: contact@lumori.es
+    Default: contact@example.com
   SesRegion:
     Type: String
     Default: eu-west-1
@@ -33,6 +36,10 @@ Parameters:
   HcaptchaSecretSsmPath:
     Type: String
     Default: /lumori/stg/hcaptcha-secret
+  OriginVerifySsmPath:
+    Type: String
+    Default: /lumori/stg/origin-verify-secret
+    Description: SSM SecureString with the secret CloudFront sends in the X-Origin-Verify header
   RouteThrottlingBurstLimit:
     Type: Number
     Default: 10
@@ -51,7 +58,7 @@ Metadata:
       - Label: { default: "SES Configuration" }
         Parameters: [SesFromEmail, SesToEmail, SesRegion]
       - Label: { default: "Security" }
-        Parameters: [AllowedOrigin, HcaptchaSecretSsmPath]
+        Parameters: [AllowedOrigin, HcaptchaSecretSsmPath, OriginVerifySsmPath]
       - Label: { default: "API Gateway Throttling" }
         Parameters: [RouteThrottlingBurstLimit, RouteThrottlingRateLimit]
 
@@ -72,6 +79,10 @@ Resources:
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
       Policies:
+        # Only SendEmail (the Lambda never uses SendRawEmail), and only for the
+        # sender's identity: the email address or its domain, whichever is verified.
+        # Note: while the account is in the SES sandbox, SES also checks recipient
+        # identities, so this policy assumes production access (out of the sandbox).
         - PolicyName: SesSendEmail
           PolicyDocument:
             Version: '2012-10-17'
@@ -79,16 +90,21 @@ Resources:
               - Effect: Allow
                 Action:
                   - ses:SendEmail
-                  - ses:SendRawEmail
-                Resource: !Sub 'arn:aws:ses:${SesRegion}:${AWS::AccountId}:identity/*'
-        - PolicyName: SsmReadHcaptchaSecret
+                Resource:
+                  - !Sub 'arn:aws:ses:${SesRegion}:${AWS::AccountId}:identity/${SesFromEmail}'
+                  - !Sub
+                    - 'arn:aws:ses:${SesRegion}:${AWS::AccountId}:identity/${SenderDomain}'
+                    - SenderDomain: !Select [1, !Split ['@', !Ref SesFromEmail]]
+        - PolicyName: SsmReadSecrets
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
               - Effect: Allow
                 Action:
                   - ssm:GetParameter
-                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${HcaptchaSecretSsmPath}'
+                Resource:
+                  - !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${HcaptchaSecretSsmPath}'
+                  - !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${OriginVerifySsmPath}'
       Tags:
         - Key: Environment
           Value: !Ref Environment
@@ -130,6 +146,9 @@ Resources:
           SES_REGION: !Ref SesRegion
           ALLOWED_ORIGIN: !Ref AllowedOrigin
           HCAPTCHA_SECRET_SSM_PATH: !Ref HcaptchaSecretSsmPath
+          ORIGIN_VERIFY_SSM_PATH: !Ref OriginVerifySsmPath
+          # prod: a missing or placeholder hCaptcha secret rejects requests (fail closed)
+          REQUIRE_CAPTCHA: !If [IsProd, 'true', 'false']
       Code:
         ZipFile: |
           # Placeholder — deploy.sh replaces this with src/contact-form-lambda.py
@@ -204,7 +223,7 @@ Outputs:
       Name: !Sub '${Environment}-${ProjectName}-apigw-domain'
 
   ApiEndpoint:
-    Description: Direct API endpoint (internal — users hit CloudFront instead)
+    Description: Direct API endpoint (internal — rejected by the Lambda without the CloudFront X-Origin-Verify header)
     Value: !Sub 'https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/contact'
     Export:
       Name: !Sub '${Environment}-${ProjectName}-api-endpoint'

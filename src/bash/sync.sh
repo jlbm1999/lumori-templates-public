@@ -1,3 +1,13 @@
 #!/bin/bash
+# sync.sh — Upload only the website files and invalidate the CloudFront cache.
+#
+# Usage:
+#   ./sync.sh [stg|prod]                         # uses ../../site
+#   WEB_DIR=/path/to/website ./sync.sh stg
+#
+# Shortcut for: ./deploy.sh <env> --website-only
 
-# aws s3 sync lumori-web-page s3://<YOUR_BUCKET_NAME> --region eu-west-1 --delete --exclude ".git/*" --exclude ".gitignore" --exclude "-claude/*"
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec "$SCRIPT_DIR/deploy.sh" "${1:-stg}" --website-only

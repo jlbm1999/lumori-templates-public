@@ -1,3 +1,4 @@
+import hmac
 import json
 import logging
 import os
@@ -15,17 +16,30 @@ logger.setLevel(logging.INFO)
 ses = boto3.client("ses", region_name=os.environ["SES_REGION"])
 ssm = boto3.client("ssm")
 
-def _load_hcaptcha_secret() -> str:
-    path = os.environ.get("HCAPTCHA_SECRET_SSM_PATH", "")
+STG_CAPTCHA_PLACEHOLDER = "placeholder-stg"
+
+# When true (prod), a missing or placeholder hCaptcha secret rejects the request
+# instead of skipping verification: the captcha fails closed.
+REQUIRE_CAPTCHA = os.environ.get("REQUIRE_CAPTCHA", "true").lower() == "true"
+
+
+def _load_ssm_secret(env_var: str) -> str:
+    path = os.environ.get(env_var, "")
     if not path:
         return ""
     try:
         return ssm.get_parameter(Name=path, WithDecryption=True)["Parameter"]["Value"]
     except Exception as exc:
-        logger.error("Could not load hCaptcha secret from SSM: %s", exc)
+        logger.error("Could not load secret from SSM (%s): %s", env_var, exc)
         return ""
 
-HCAPTCHA_SECRET = _load_hcaptcha_secret()
+
+HCAPTCHA_SECRET = _load_ssm_secret("HCAPTCHA_SECRET_SSM_PATH")
+
+# Shared secret that CloudFront adds as the X-Origin-Verify header. Requests that
+# reach API Gateway directly (bypassing CloudFront, its WAF and its security
+# headers) do not carry it and are rejected.
+ORIGIN_VERIFY_SECRET = _load_ssm_secret("ORIGIN_VERIFY_SSM_PATH")
 
 EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$")
 
@@ -41,10 +55,22 @@ def respond(status: int, body: dict) -> dict:
     return {"statusCode": status, "headers": CORS_HEADERS, "body": json.dumps(body)}
 
 
+def is_from_cloudfront(event: dict) -> bool:
+    if not ORIGIN_VERIFY_SECRET:
+        logger.error("Origin verification secret not configured: rejecting request")
+        return False  # Fail closed
+    headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
+    received = headers.get("x-origin-verify", "")
+    return hmac.compare_digest(received.encode(), ORIGIN_VERIFY_SECRET.encode())
+
+
 def verify_hcaptcha(token: str) -> bool:
     secret = HCAPTCHA_SECRET
-    if not secret or secret == "placeholder-stg":
-        return True  # Skip verification if not configured
+    if not secret or secret == STG_CAPTCHA_PLACEHOLDER:
+        if REQUIRE_CAPTCHA:
+            logger.error("hCaptcha secret missing or placeholder while REQUIRE_CAPTCHA is on")
+            return False  # Fail closed
+        return True  # stg only: captcha intentionally disabled
     data = urllib.parse.urlencode({"secret": secret, "response": token}).encode()
     req = urllib.request.Request("https://hcaptcha.com/siteverify", data=data)
     last_exc = None
@@ -64,6 +90,9 @@ def verify_hcaptcha(token: str) -> bool:
 
 
 def lambda_handler(event, context):
+    if not is_from_cloudfront(event):
+        return respond(403, {"error": "Forbidden"})
+
     if event.get("requestContext", {}).get("http", {}).get("method") == "OPTIONS":
         return respond(200, {})
 

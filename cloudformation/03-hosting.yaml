@@ -3,7 +3,9 @@ Description: 'Lumori - [3/3] Static hosting: S3 + CloudFront (proxies /contact t
 
 # Deploy in eu-west-1 AFTER 02-contact-api.yaml.
 # CloudFront routes /* to S3 and /contact to API Gateway.
-# The single WAF (01-waf-global) protects both paths at the edge.
+# The single WAF (01-waf-global) protects both paths at the edge. CloudFront adds
+# an X-Origin-Verify header to /contact requests and the Lambda rejects any request
+# without it, so the API Gateway endpoint cannot be used to bypass the WAF.
 #
 # Prerequisites:
 #   1. Deploy 01-waf-global.yaml in us-east-1.
@@ -25,7 +27,7 @@ Parameters:
   DomainName:
     Type: String
     Default: ''
-    Description: Custom domain, e.g. lumori.es (leave empty to use CloudFront domain)
+    Description: Custom domain, e.g. example.com (leave empty to use CloudFront domain)
   AcmCertificateArn:
     Type: String
     Default: ''
@@ -34,6 +36,11 @@ Parameters:
     Type: String
     Default: ''
     Description: WAF WebACL ARN from 01-waf-global stack
+  OriginVerifySecret:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+    Description: Shared secret sent to API Gateway in the X-Origin-Verify header (deploy.sh reads it from SSM)
 
 Conditions:
   IsProd:          !Equals [!Ref Environment, prod]
@@ -62,7 +69,7 @@ Metadata:
       - Label: { default: "Domain & TLS" }
         Parameters: [DomainName, AcmCertificateArn]
       - Label: { default: "Security" }
-        Parameters: [CloudFrontWafWebAclArn]
+        Parameters: [CloudFrontWafWebAclArn, OriginVerifySecret]
 
 Resources:
 
@@ -206,6 +213,10 @@ Resources:
               OriginSSLProtocols: [TLSv1.2]
               OriginReadTimeout: 30       # Covers Lambda cold starts (~3s) with headroom
               OriginKeepaliveTimeout: 5
+            # Proves to the Lambda that the request came through CloudFront (and its WAF)
+            OriginCustomHeaders:
+              - HeaderName: X-Origin-Verify
+                HeaderValue: !Ref OriginVerifySecret
 
         # Default behavior: serve static site from S3
         DefaultCacheBehavior:

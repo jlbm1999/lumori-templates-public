@@ -1,10 +1,30 @@
+# Checks skipped on purpose. Lumori is a small, low-traffic website; each control
+# below adds cost or complexity that is not proportionate to that risk.
 skip-check:
+  # CloudWatch Logs encrypted with a customer-managed KMS key. Logs hold no secrets and
+  # are already encrypted at rest by CloudWatch; a CMK would add a monthly key cost.
   - CKV_AWS_158
+  # Lambda environment variables encrypted with a customer-managed KMS key. They only
+  # hold config and SSM paths; the secrets themselves live in SSM SecureString.
   - CKV_AWS_173
+  # Lambda inside a VPC. The function only calls public AWS APIs (SES, SSM) and hCaptcha;
+  # a VPC would require a NAT gateway (~$30/month) for no security benefit.
   - CKV_AWS_117
+  # S3 server access logging. The bucket is private and only readable by CloudFront (OAC).
   - CKV_AWS_18
+  # Lambda reserved concurrency. Abuse is limited earlier by API Gateway throttling
+  # (burst 10, 2 req/s) and the WAF rate limit in prod.
   - CKV_AWS_115
+  # Lambda dead letter queue. It is invoked synchronously by API Gateway: failures are
+  # returned to the user, who can retry; a DLQ only applies to async invocations.
   - CKV_AWS_116
+  # API Gateway v2 access logging. The Lambda logs every request outcome to CloudWatch
+  # and X-Ray traces each invocation.
   - CKV_AWS_95
+  # CloudFront access logging. Would need a separate log bucket; not worth it for the
+  # traffic level. WAF metrics in CloudWatch cover blocked requests.
   - CKV_AWS_86
+  # CloudFront viewer certificate TLS 1.2+. prod uses TLSv1.2_2021 with the ACM
+  # certificate; stg uses the default *.cloudfront.net certificate, which cannot set
+  # a minimum protocol version.
   - CKV_AWS_174

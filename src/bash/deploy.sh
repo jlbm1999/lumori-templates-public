@@ -7,23 +7,25 @@
 #   ./deploy.sh prod --website-only  # Only sync S3 + invalidate CloudFront cache
 #
 # Deploy order:
-#   stg:  02-contact-api → 03-hosting  (no WAF — saves $6/mes during testing)
+#   stg:  02-contact-api → 03-hosting  (no WAF — saves ~$6/month during testing)
 #   prod: 01-waf-global → 02-contact-api → 03-hosting
 #
 # Prerequisites:
 #   - AWS CLI configured with sufficient permissions
 #   - zip installed
 #   - SES sender email/domain verified in eu-west-1:
-#     aws ses verify-email-identity --email-address noreply@lumori.es --region eu-west-1
-#   - hCaptcha secret stored in SSM:
-#     aws ssm put-parameter --name /lumori/hcaptcha-secret --value "SECRET" --type SecureString --region eu-west-1
+#     aws ses verify-email-identity --email-address contact@example.com --region eu-west-1
+#   - hCaptcha secret stored in SSM (prod only; stg gets a placeholder automatically):
+#     aws ssm put-parameter --name /lumori/prod/hcaptcha-secret --value "SECRET" --type SecureString --region eu-west-1
+#   - Website files: ../../site by default, or any folder via WEB_DIR:
+#     WEB_DIR=/path/to/website ./deploy.sh stg
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CF_DIR="$SCRIPT_DIR/../../cloudformation"
 LAMBDA_DIR="$SCRIPT_DIR/../lambda"
-WEB_DIR="$SCRIPT_DIR/../../../lumori-web-page"
+WEB_DIR="${WEB_DIR:-$SCRIPT_DIR/../../site}"   # override with WEB_DIR=/path/to/website
 
 # ── Configuration — edit before first deploy ─────────────────────────────────
 ENV="${1:-stg}"
@@ -31,11 +33,18 @@ PROJECT="lumori"
 REGION="eu-west-1"
 REGION_GLOBAL="us-east-1"   # WAF for CloudFront must live in us-east-1
 HCAPTCHA_SSM_PATH="/lumori/${ENV}/hcaptcha-secret"
+ORIGIN_VERIFY_SSM_PATH="/lumori/${ENV}/origin-verify-secret"
 
-SES_FROM="contact@lumori.es"
-SES_TO="contact@lumori.es"
-DOMAIN_NAME="lumori.es"               # e.g. lumori.es — leave empty to use CF domain
-ACM_CERT_ID="<YOUR_ACM_CERTIFICATE_ID>"  # Certificate ID from us-east-1 ACM (placeholder: replace before deploying prod)
+SES_FROM="contact@example.com"
+SES_TO="contact@example.com"
+# Custom domain and certificate apply to prod only; stg always uses the CloudFront domain.
+DOMAIN_NAME="lumori.es"                  # leave empty to use the CloudFront domain in prod too
+ACM_CERT_ID="<YOUR_ACM_CERTIFICATE_ID>"  # certificate ID in us-east-1 ACM (placeholder: replace before deploying prod)
+if [[ "${ENV}" != "prod" ]]; then
+  DOMAIN_NAME=""
+  ACM_CERT_ID=""
+fi
+REQUIRE_CAPTCHA=$([[ "${ENV}" == "prod" ]] && echo true || echo false)
 
 SKIP_WAF=false
 WEBSITE_ONLY=false
@@ -92,6 +101,7 @@ get_output() {
 # ── Validate prerequisites ───────────────────────────────────────────────────
 command -v aws  >/dev/null || die "AWS CLI not found"
 command -v zip  >/dev/null || die "zip not found"
+[[ -d "$WEB_DIR" ]] || die "Website directory not found: $WEB_DIR (set WEB_DIR=/path/to/website)"
 
 AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text) \
   || die "Could not resolve AWS account ID — check your AWS credentials"
@@ -127,6 +137,21 @@ else
   die "SSM parameter '$HCAPTCHA_SSM_PATH' not found in $REGION. Create it first:
   aws ssm put-parameter --name '$HCAPTCHA_SSM_PATH' --value 'SECRET' --type SecureString --region $REGION"
 fi
+
+# Origin verification secret — shared by CloudFront (header) and the Lambda (check).
+# Created once per environment with a random value and reused on later deploys.
+log "Checking SSM parameter $ORIGIN_VERIFY_SSM_PATH"
+if ! aws ssm get-parameter --name "$ORIGIN_VERIFY_SSM_PATH" --region "$REGION" \
+     --query 'Parameter.Name' --output text >/dev/null 2>&1; then
+  command -v openssl >/dev/null || die "openssl not found (needed to generate the origin secret)"
+  aws ssm put-parameter --name "$ORIGIN_VERIFY_SSM_PATH" --value "$(openssl rand -hex 32)" \
+    --type SecureString --region "$REGION" >/dev/null
+  ok "Origin verification secret created"
+else
+  ok "SSM parameter found"
+fi
+ORIGIN_VERIFY_SECRET=$(aws ssm get-parameter --name "$ORIGIN_VERIFY_SSM_PATH" --with-decryption \
+  --region "$REGION" --query 'Parameter.Value' --output text)
 
 # ── Website-only shortcut ────────────────────────────────────────────────────
 if [[ "$WEBSITE_ONLY" == "true" ]]; then
@@ -170,7 +195,8 @@ ok "Lambda packaged"
 deploy_stack "02-contact-api" "$CF_DIR/02-contact-api.yaml" "$REGION" \
   "SesFromEmail=$SES_FROM" \
   "SesToEmail=$SES_TO" \
-  "HcaptchaSecretSsmPath=$HCAPTCHA_SSM_PATH"
+  "HcaptchaSecretSsmPath=$HCAPTCHA_SSM_PATH" \
+  "OriginVerifySsmPath=$ORIGIN_VERIFY_SSM_PATH"
 
 LAMBDA_NAME=$(get_output "02-contact-api" "LambdaFunctionName")
 APIGW_DOMAIN=$(get_output "02-contact-api" "ApiGatewayDomain")
@@ -185,7 +211,7 @@ aws lambda update-function-code \
 ok "Lambda code updated"
 
 # ── 03: Hosting (S3 + CloudFront with APIGW origin) ──────────────────────────
-HOSTING_PARAMS=("ApiGatewayDomain=$APIGW_DOMAIN")
+HOSTING_PARAMS=("ApiGatewayDomain=$APIGW_DOMAIN" "OriginVerifySecret=$ORIGIN_VERIFY_SECRET")
 [[ -n "$WAF_ACL_ARN" ]]  && HOSTING_PARAMS+=("CloudFrontWafWebAclArn=$WAF_ACL_ARN")
 [[ -n "$DOMAIN_NAME" ]]  && HOSTING_PARAMS+=("DomainName=$DOMAIN_NAME")
 [[ -n "$ACM_CERT_ARN" ]] && HOSTING_PARAMS+=("AcmCertificateArn=$ACM_CERT_ARN")
@@ -208,7 +234,9 @@ aws lambda update-function-configuration \
     SES_TO=$SES_TO,
     SES_REGION=$REGION,
     ALLOWED_ORIGIN=$FINAL_ORIGIN,
-    HCAPTCHA_SECRET_SSM_PATH=$HCAPTCHA_SSM_PATH
+    HCAPTCHA_SECRET_SSM_PATH=$HCAPTCHA_SSM_PATH,
+    ORIGIN_VERIFY_SSM_PATH=$ORIGIN_VERIFY_SSM_PATH,
+    REQUIRE_CAPTCHA=$REQUIRE_CAPTCHA
   }" \
   --region "$REGION" \
   --query 'FunctionName' \
@@ -238,7 +266,7 @@ echo "  Website URL:    https://${DOMAIN_NAME:-$CF_DOMAIN}"
 echo "  S3 Bucket:      $BUCKET"
 echo "  CloudFront ID:  $CF_ID"
 echo ""
-warn "ACTION REQUIRED — Update lumori-web-page/js/scripts.js:"
+warn "ACTION REQUIRED — Set the contact form endpoint in your website JavaScript:"
 echo "  const CONTACT_API_URL = \"$CONTACT_URL\";"
 echo ""
 warn "ACTION REQUIRED — Verify your SES sender ($SES_FROM) in eu-west-1 if not done:"

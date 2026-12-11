@@ -16,6 +16,7 @@ ENV="${1:-stg}"
 PROJECT="lumori"
 REGION="eu-west-1"
 HCAPTCHA_SSM_PATH="/lumori/${ENV}/hcaptcha-secret"
+ORIGIN_VERIFY_SSM_PATH="/lumori/${ENV}/origin-verify-secret"
 
 # ── Safety guard ─────────────────────────────────────────────────────────────
 [[ "$ENV" == "prod" ]] && { echo -e "\033[1;31m✗ destroy.sh refuses to run on prod\033[0m" >&2; exit 1; }
@@ -101,10 +102,12 @@ delete_stack "03-hosting"
 delete_stack "02-contact-api"
 # 01-waf-global is not deployed in stg — skip
 
-# ── Step 3: delete SSM placeholder created by deploy.sh for stg ──────────────
-log "Removing SSM parameter $HCAPTCHA_SSM_PATH"
-aws ssm delete-parameter --name "$HCAPTCHA_SSM_PATH" --region "$REGION" \
-  >/dev/null 2>&1 && ok "SSM parameter deleted" || warn "SSM parameter not found — already deleted?"
+# ── Step 3: delete SSM parameters created by deploy.sh for stg ──────────────
+for param in "$HCAPTCHA_SSM_PATH" "$ORIGIN_VERIFY_SSM_PATH"; do
+  log "Removing SSM parameter $param"
+  aws ssm delete-parameter --name "$param" --region "$REGION" \
+    >/dev/null 2>&1 && ok "SSM parameter deleted" || warn "SSM parameter not found — already deleted?"
+done
 
 # ── Done ─────────────────────────────────────────────────────────────────────
 echo ""

@@ -1,9 +1,11 @@
 # lumori-templates
 
+[![Security checks](https://github.com/jlbm1999/lumori-templates-public/actions/workflows/security-checks.yaml/badge.svg)](https://github.com/jlbm1999/lumori-templates-public/actions/workflows/security-checks.yaml)
+
 AWS infrastructure for lumori.es. It deploys a static website with a contact form on S3 + CloudFront + Lambda + SES.
 
 > [!NOTE]
-> This is the public, sanitized copy of a private repository. Account-specific values (such as the ACM certificate ID) have been replaced with placeholders, and the lumori.es site is no longer online.
+> This is the public, sanitized copy of the latest version of a private repository, which will not be published. Account-specific values (such as the ACM certificate ID) have been replaced with placeholders, and the lumori.es site is no longer online. The original website is not included: `site/` holds a minimal placeholder page.
 
 ## Architecture
 
@@ -25,10 +27,11 @@ cloudformation/
 src/
   bash/
     deploy.sh              # Deploys the whole infrastructure
-    sync.sh                # Uploads only the website files to S3
+    sync.sh                # Uploads only the website files (deploy.sh --website-only)
     destroy.sh             # Deletes all stg resources
   lambda/
     contact-form-lambda.py # Contact form handler
+site/                      # Placeholder website (replace it, or set WEB_DIR)
 ```
 
 ## Prerequisites
@@ -39,9 +42,14 @@ src/
   ```bash
   aws ses verify-email-identity --email-address contact@example.com --region eu-west-1
   ```
-- SSM parameter holding the hCaptcha secret (the script creates a placeholder automatically in stg):
+- SSM parameter holding the hCaptcha secret, at `/lumori/<env>/hcaptcha-secret`. In stg the script creates a placeholder automatically (captcha disabled); prod requires the real value:
   ```bash
-  aws ssm put-parameter --name /route/hcaptcha-secret --value "SECRET" --type SecureString --region eu-west-1
+  aws ssm put-parameter --name /lumori/prod/hcaptcha-secret --value "SECRET" --type SecureString --region eu-west-1
+  ```
+- `openssl`, used once per environment to generate the origin verification secret (`/lumori/<env>/origin-verify-secret`).
+- The website files. `deploy.sh` uploads `site/` by default; to deploy another folder:
+  ```bash
+  WEB_DIR=/path/to/website ./deploy.sh stg
   ```
 
 ## Usage
@@ -77,13 +85,22 @@ DOMAIN_NAME="lumori.es"
 ACM_CERT_ID="<YOUR_ACM_CERTIFICATE_ID>"   # certificate in us-east-1; the ARN is built with the current account ID
 ```
 
+Both values only apply to prod: stg always uses the `*.cloudfront.net` domain. Also set `SES_FROM` and `SES_TO` to your verified SES addresses.
+
 ## Environments
 
 | | stg | prod |
 |---|---|---|
 | WAF | No | Yes |
 | Domain | `*.cloudfront.net` | `lumori.es` |
-| hCaptcha | Disabled (SSM placeholder) | Enabled |
+| hCaptcha | Disabled (SSM placeholder) | Enabled, fails closed (`REQUIRE_CAPTCHA=true`) |
 | S3 DeletionPolicy | Delete | Retain |
 | Log retention | 14 days | 90 days |
 | Estimated cost | ~$0 | ~$9–10/month |
+
+## Security notes
+
+- **Origin verification.** CloudFront adds an `X-Origin-Verify` header to `/contact` requests. Its value is a random secret stored in SSM, and the Lambda rejects any request without it (403). Calling the `execute-api` endpoint directly therefore cannot bypass the WAF or the security headers.
+- **Captcha fails closed in prod.** If the hCaptcha secret cannot be read from SSM, or is still the stg placeholder, the Lambda rejects the request instead of skipping verification.
+- **Least-privilege IAM.** The Lambda can only call `ses:SendEmail` for the sender's identity, and `ssm:GetParameter` for its two parameters. While the account is in the SES sandbox, SES also checks recipient identities, so the policy assumes production SES access.
+- **CI.** Every push and PR runs gitleaks, cfn-lint, Checkov (pinned to a commit SHA), Bandit and ShellCheck. The Checkov checks skipped on purpose are justified in [`cloudformation/.checkov.yaml`](cloudformation/.checkov.yaml).
