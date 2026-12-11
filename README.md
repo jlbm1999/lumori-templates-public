@@ -101,6 +101,7 @@ Both values only apply to prod: stg always uses the `*.cloudfront.net` domain. A
 ## Security notes
 
 - **Origin verification.** CloudFront adds an `X-Origin-Verify` header to `/contact` requests. Its value is a random secret stored in SSM, and the Lambda rejects any request without it (403). Calling the `execute-api` endpoint directly therefore cannot bypass the WAF or the security headers.
+  - Known limitations: the secret is static (no automatic rotation), and since it is a `NoEcho` CloudFormation parameter it is stored in the CloudFront distribution configuration. To rotate it, change the value in SSM and run `deploy.sh` again (the Lambda code update recycles its execution environments).
 - **Captcha fails closed in prod.** If the hCaptcha secret cannot be read from SSM, or is still the stg placeholder, the Lambda rejects the request instead of skipping verification.
 - **Least-privilege IAM.** The Lambda can only call `ses:SendEmail` for the sender's identity, and `ssm:GetParameter` for its two parameters. While the account is in the SES sandbox, SES also checks recipient identities, so the policy assumes production SES access.
 - **CI.** Every push and PR runs gitleaks, cfn-lint, Checkov (pinned to a commit SHA), Bandit and ShellCheck. The Checkov checks skipped on purpose are justified in [`cloudformation/.checkov.yaml`](cloudformation/.checkov.yaml).
