@@ -1,0 +1,285 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Lumori - [3/3] Static hosting: S3 + CloudFront (proxies /contact to API Gateway)'
+
+# Deploy in eu-west-1 AFTER 02-contact-api.yaml.
+# CloudFront routes /* to S3 and /contact to API Gateway.
+# The single WAF (01-waf-global) protects both paths at the edge.
+#
+# Prerequisites:
+#   1. Deploy 01-waf-global.yaml in us-east-1.
+#   2. Deploy 02-contact-api.yaml in eu-west-1 and note its ApiGatewayDomain output.
+#   3. (Optional) ACM certificate in us-east-1 for a custom domain.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [stg, prod]
+    Default: stg
+  ProjectName:
+    Type: String
+    Default: lumori
+  # API Gateway hostname from 02-contact-api stack output (no https://)
+  ApiGatewayDomain:
+    Type: String
+    Description: API Gateway domain from 02-contact-api output, e.g. abc123.execute-api.eu-west-1.amazonaws.com
+  DomainName:
+    Type: String
+    Default: ''
+    Description: Custom domain, e.g. lumori.es (leave empty to use CloudFront domain)
+  AcmCertificateArn:
+    Type: String
+    Default: ''
+    Description: ACM certificate ARN in us-east-1 (required if DomainName is set)
+  CloudFrontWafWebAclArn:
+    Type: String
+    Default: ''
+    Description: WAF WebACL ARN from 01-waf-global stack
+
+Conditions:
+  IsProd:          !Equals [!Ref Environment, prod]
+  HasDomain:       !Not [!Equals [!Ref DomainName, '']]
+  HasCert:         !Not [!Equals [!Ref AcmCertificateArn, '']]
+  HasWaf:          !Not [!Equals [!Ref CloudFrontWafWebAclArn, '']]
+  UseCustomDomain: !And [!Condition HasDomain, !Condition HasCert]
+
+# Fail fast if DomainName is set without its required ACM certificate
+Rules:
+  DomainRequiresCert:
+    RuleCondition: !Not [!Equals [!Ref DomainName, '']]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref AcmCertificateArn, '']]
+        AssertDescription: >-
+          AcmCertificateArn is required when DomainName is set.
+          Request a certificate in us-east-1 and provide its ARN.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: "Environment" }
+        Parameters: [Environment, ProjectName]
+      - Label: { default: "API Gateway Origin" }
+        Parameters: [ApiGatewayDomain]
+      - Label: { default: "Domain & TLS" }
+        Parameters: [DomainName, AcmCertificateArn]
+      - Label: { default: "Security" }
+        Parameters: [CloudFrontWafWebAclArn]
+
+Resources:
+
+  # ---------- S3 Bucket (private — served only through CloudFront) ----------
+  WebsiteBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub '${Environment}-${ProjectName}-website'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldVersions
+            Status: Enabled
+            NoncurrentVersionExpirationInDays: 30
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # ---------- CloudFront Origin Access Control (for S3) ----------
+  OriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${Environment}-${ProjectName}-oac'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # ---------- S3 Bucket Policy — allow only CloudFront OAC ----------
+  WebsiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref WebsiteBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontOAC
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${WebsiteBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution}'
+
+  # ---------- Security Headers Policy (applied to both behaviors) ----------
+  SecurityHeadersPolicy:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub '${Environment}-${ProjectName}-security-headers'
+        SecurityHeadersConfig:
+          StrictTransportSecurity:
+            AccessControlMaxAgeSec: 31536000
+            IncludeSubdomains: true
+            Preload: true
+            Override: true
+          ContentTypeOptions:
+            Override: true
+          FrameOptions:
+            FrameOption: DENY
+            Override: true
+          XSSProtection:
+            ModeBlock: true
+            Protection: true
+            Override: true
+          ReferrerPolicy:
+            ReferrerPolicy: strict-origin-when-cross-origin
+            Override: true
+          ContentSecurityPolicy:
+            ContentSecurityPolicy: >-
+              default-src 'self';
+              script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://cdn.jsdelivr.net https://js.hcaptcha.com;
+              style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net;
+              font-src 'self' https://fonts.gstatic.com https://cdn.jsdelivr.net;
+              img-src 'self' data: https://placehold.co;
+              connect-src 'self' https://hcaptcha.com https://newassets.hcaptcha.com https://api.hcaptcha.com;
+              frame-src https://hcaptcha.com https://newassets.hcaptcha.com;
+              form-action 'self';
+              object-src 'none';
+              base-uri 'self'
+            Override: true
+
+  # ---------- CloudFront Distribution ----------
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub '${Environment}-${ProjectName}'
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: PriceClass_100
+
+        Aliases: !If
+          - UseCustomDomain
+          - [!Ref DomainName, !Sub 'www.${DomainName}']
+          - !Ref AWS::NoValue
+
+        ViewerCertificate: !If
+          - UseCustomDomain
+          - AcmCertificateArn: !Ref AcmCertificateArn
+            SslSupportMethod: sni-only
+            MinimumProtocolVersion: TLSv1.2_2021
+          - CloudFrontDefaultCertificate: true
+
+        WebACLId: !If [HasWaf, !Ref CloudFrontWafWebAclArn, !Ref AWS::NoValue]
+
+        Origins:
+          # Origin 1: S3 for static assets (via OAC)
+          - Id: S3Origin
+            DomainName: !GetAtt WebsiteBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt OriginAccessControl.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+
+          # Origin 2: API Gateway for /contact (HTTPS custom origin)
+          - Id: ApiGatewayOrigin
+            DomainName: !Ref ApiGatewayDomain
+            CustomOriginConfig:
+              HTTPSPort: 443
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 30       # Covers Lambda cold starts (~3s) with headroom
+              OriginKeepaliveTimeout: 5
+
+        # Default behavior: serve static site from S3
+        DefaultCacheBehavior:
+          TargetOriginId: S3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6        # CachingOptimized
+          OriginRequestPolicyId: 88a5eaf4-2fd4-4709-b370-b4c650ea3fcf # CORS-S3Origin
+          ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+          Compress: true
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+
+        CacheBehaviors:
+          # /contact behavior: proxy POST requests to API Gateway, never cache
+          - PathPattern: /contact
+            TargetOriginId: ApiGatewayOrigin
+            ViewerProtocolPolicy: redirect-to-https
+            # AllowedMethods must include POST + preflight OPTIONS
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+            CachedMethods: [GET, HEAD]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad        # CachingDisabled
+            # AllViewerExceptHostHeader forwards Origin header so APIGW/Lambda can set CORS correctly
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac # AllViewerExceptHostHeader
+            ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+            Compress: false
+
+        # S3 with OAC returns 403 for missing objects — map both to error.html
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 404
+            ResponsePagePath: /error.html
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 404
+            ResponseCode: 404
+            ResponsePagePath: /error.html
+            ErrorCachingMinTTL: 0
+
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: ManagedBy
+          Value: CloudFormation
+
+Outputs:
+  BucketName:
+    Description: S3 bucket to upload your website files to
+    Value: !Ref WebsiteBucket
+    Export:
+      Name: !Sub '${Environment}-${ProjectName}-website-bucket'
+
+  CloudFrontDistributionId:
+    Description: CloudFront Distribution ID (use for cache invalidations after deploy)
+    Value: !Ref CloudFrontDistribution
+    Export:
+      Name: !Sub '${Environment}-${ProjectName}-cf-distribution-id'
+
+  CloudFrontDomain:
+    Description: CloudFront domain — point your DNS CNAME here
+    Value: !GetAtt CloudFrontDistribution.DomainName
+    Export:
+      Name: !Sub '${Environment}-${ProjectName}-cf-domain'
+
+  WebsiteUrl:
+    Description: Website URL
+    Value: !If
+      - UseCustomDomain
+      - !Sub 'https://${DomainName}'
+      - !Sub 'https://${CloudFrontDistribution.DomainName}'
+
+  ContactFormApiUrl:
+    Description: URL to set as CONTACT_API_URL in scripts.js
+    Value: !If
+      - UseCustomDomain
+      - !Sub 'https://${DomainName}/contact'
+      - !Sub 'https://${CloudFrontDistribution.DomainName}/contact'

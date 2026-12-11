@@ -1,0 +1,216 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Lumori - [2/3] Contact form backend: Lambda + API Gateway HTTP API'
+
+# Deploy in eu-west-1 BEFORE 03-hosting.yaml (its output feeds the CloudFront origin).
+# Prerequisites:
+#   1. Verify your sender email/domain in SES (eu-west-1) before first submission.
+#   2. Store your hCaptcha secret in SSM Parameter Store:
+#      aws ssm put-parameter --name /lumori/hcaptcha-secret --value "YOUR_SECRET" --type SecureString
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [stg, prod]
+    Default: stg
+  ProjectName:
+    Type: String
+    Default: lumori
+  SesFromEmail:
+    Type: String
+    Description: Verified SES sender address, e.g. contact@lumori.es
+  SesToEmail:
+    Type: String
+    Default: contact@lumori.es
+  SesRegion:
+    Type: String
+    Default: eu-west-1
+  # CORS origin — set to your CloudFront or custom domain after first deploy.
+  # Use '*' on the first deploy; update once you have the CF URL.
+  AllowedOrigin:
+    Type: String
+    Default: '*'
+    Description: CORS allowed origin, e.g. https://lumori.es
+  HcaptchaSecretSsmPath:
+    Type: String
+    Default: /lumori/stg/hcaptcha-secret
+  RouteThrottlingBurstLimit:
+    Type: Number
+    Default: 10
+  RouteThrottlingRateLimit:
+    Type: Number
+    Default: 2
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: "Environment" }
+        Parameters: [Environment, ProjectName]
+      - Label: { default: "SES Configuration" }
+        Parameters: [SesFromEmail, SesToEmail, SesRegion]
+      - Label: { default: "Security" }
+        Parameters: [AllowedOrigin, HcaptchaSecretSsmPath]
+      - Label: { default: "API Gateway Throttling" }
+        Parameters: [RouteThrottlingBurstLimit, RouteThrottlingRateLimit]
+
+Resources:
+
+  # ---------- Lambda Execution Role ----------
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Environment}-${ProjectName}-contact-lambda-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: SesSendEmail
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ses:SendEmail
+                  - ses:SendRawEmail
+                Resource: !Sub 'arn:aws:ses:${SesRegion}:${AWS::AccountId}:identity/*'
+        - PolicyName: SsmReadHcaptchaSecret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${HcaptchaSecretSsmPath}'
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # ---------- CloudWatch Log Group for Lambda ----------
+  LambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${Environment}-${ProjectName}-contact'
+      RetentionInDays: !If [IsProd, 90, 14]
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # ---------- Lambda Function ----------
+  ContactLambda:
+    Type: AWS::Lambda::Function
+    DependsOn: LambdaLogGroup
+    Properties:
+      FunctionName: !Sub '${Environment}-${ProjectName}-contact'
+      Runtime: python3.12
+      Handler: contact-form-lambda.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 15
+      MemorySize: 128
+
+      Environment:
+        Variables:
+          SES_FROM: !Ref SesFromEmail
+          SES_TO: !Ref SesToEmail
+          SES_REGION: !Ref SesRegion
+          ALLOWED_ORIGIN: !Ref AllowedOrigin
+          HCAPTCHA_SECRET_SSM_PATH: !Ref HcaptchaSecretSsmPath
+      Code:
+        ZipFile: |
+          # Placeholder — deploy.sh replaces this with src/contact-form-lambda.py
+          def lambda_handler(event, context):
+              return {"statusCode": 200, "body": "ok"}
+      LoggingConfig:
+        LogGroup: !Ref LambdaLogGroup
+      TracingConfig:
+        Mode: Active
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # ---------- API Gateway HTTP API ----------
+  # No CorsConfiguration here — CORS headers are returned by Lambda directly,
+  # and CloudFront forwards them to the browser. Avoids duplicate headers.
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub '${Environment}-${ProjectName}-contact-api'
+      ProtocolType: HTTP
+      Description: Lumori contact form API (behind CloudFront)
+      Tags:
+        Environment: !Ref Environment
+        Project: !Ref ProjectName
+        ManagedBy: CloudFormation
+
+  HttpApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: !Ref RouteThrottlingBurstLimit
+        ThrottlingRateLimit: !Ref RouteThrottlingRateLimit
+
+  HttpApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt ContactLambda.Arn
+      PayloadFormatVersion: '2.0'
+      TimeoutInMillis: 15000
+
+  HttpApiRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /contact
+      Target: !Sub 'integrations/${HttpApiIntegration}'
+
+  LambdaApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ContactLambda
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*'
+
+Outputs:
+  # Hostname only (no https://) — used as CloudFront origin in 03-hosting.yaml
+  ApiGatewayDomain:
+    Description: API Gateway hostname for CloudFront origin configuration
+    Value: !Sub '${HttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+    Export:
+      Name: !Sub '${Environment}-${ProjectName}-apigw-domain'
+
+  ApiEndpoint:
+    Description: Direct API endpoint (internal — users hit CloudFront instead)
+    Value: !Sub 'https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/contact'
+    Export:
+      Name: !Sub '${Environment}-${ProjectName}-api-endpoint'
+
+  LambdaFunctionName:
+    Description: Lambda function name
+    Value: !Ref ContactLambda
+    Export:
+      Name: !Sub '${Environment}-${ProjectName}-lambda-name'
